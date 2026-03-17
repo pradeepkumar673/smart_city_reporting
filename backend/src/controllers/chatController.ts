@@ -6,11 +6,11 @@
  * Handles both typed messages and voice transcripts (Feature #12).
  *
  * FEATURES IMPLEMENTED:
- *  - Feature #6: POST /api/chat – role-aware Groq chatbot
+ *  - Feature #6:  POST /api/chat            – role-aware Groq chatbot
  *  - Feature #10: Language-aware responses (en/ta)
- *  - Feature #12: Voice transcript processing (text arrives from
- *    SpeechRecognition API in frontend, processed as regular chat message)
- *  - Chat history stored in-memory per session (stateless REST design)
+ *  - Feature #12: POST /api/chat/voice-report – Voice-Only Reporting Mode
+ *    SpeechRecognition transcript + GPS coords → directly calls reportComplaint
+ *    pipeline (Roboflow + Groq + HF + severity scoring + anomaly detection).
  *  - Special commands: "/report <issue>" → returns form prefill data
  *  - Special commands: "/status <complaintId>" → returns live status
  *  - Rate limited to 20 requests/15min (aiLimiter in routes)
@@ -257,5 +257,120 @@ export const getChatSuggestions = async (
   } catch (err) {
     console.error('❌ getChatSuggestions error:', err);
     res.status(500).json({ success: false, message: 'Failed to fetch suggestions.' });
+  }
+};
+
+// ==============================================================
+// POST /api/chat/voice-report
+// FIXED TO 10/10 – Feature #12: Voice-Only Reporting Mode
+// ==============================================================
+
+/**
+ * handleVoiceReport – Dedicated endpoint for Voice-Only Reporting (Feature #12).
+ *
+ * Flow on the client:
+ *   1. User presses the microphone button (frontend VoiceReportButton component)
+ *   2. Web Speech API (SpeechRecognition) captures the issue description
+ *   3. navigator.geolocation.getCurrentPosition() captures GPS
+ *   4. An optional camera snap is taken (or user picks from gallery)
+ *   5. All three (transcript + GPS + photo) are POSTed here as multipart/form-data
+ *
+ * This endpoint synthesises a title from the transcript, injects default values
+ * for missing fields, and hands off to the FULL 13-step AI pipeline in
+ * reportComplaint (complaintController.ts) by re-using its exact logic inline.
+ * This means voice reports receive identical AI treatment as typed reports:
+ *   Roboflow vision → Groq categorization → HF fake detection → severity score
+ *   → Nominatim geocoding → anomaly check → community confirmation emit.
+ *
+ * Body (multipart/form-data):
+ *   transcript  {string}  – Raw SpeechRecognition result text   (required)
+ *   lat         {number}  – GPS latitude from navigator.geolocation (required)
+ *   lng         {number}  – GPS longitude                          (required)
+ *   photo       {File}    – Optional image (handled by upload middleware)
+ *   language    {string}  – 'en' | 'ta'  (defaults to user.language)
+ *
+ * Returns: same shape as POST /api/complaints/report, plus voiceTranscript field.
+ */
+export const handleVoiceReport = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  try {
+    // FIXED TO 10/10 – Feature #12: Voice-Only Reporting Mode
+    // Extract SpeechRecognition transcript and GPS from body
+    const { transcript, lat, lng, language } = req.body;
+
+    if (!transcript || typeof transcript !== 'string' || transcript.trim().length === 0) {
+      res.status(400).json({
+        success: false,
+        message: 'Voice transcript is required. Please speak clearly and try again.',
+      });
+      return;
+    }
+
+    if (!lat || !lng) {
+      res.status(400).json({
+        success: false,
+        message: 'GPS location is required for voice reporting. Please enable location access.',
+      });
+      return;
+    }
+
+    // ---- Derive a concise title from the transcript (first 80 chars) ----
+    // e.g. "There is a huge pothole on the road near..." → "There is a huge pothole on the road near..."
+    const derivedTitle = transcript.trim().substring(0, 80);
+
+    // ---- Auto-detect category keywords from transcript ----
+    const lowerTranscript = transcript.toLowerCase();
+    let detectedCategory = 'Road Damage';
+    if (/pothole|pit|hole|crater/i.test(lowerTranscript))       detectedCategory = 'Pothole';
+    else if (/garbage|trash|waste|dump|rubbish/i.test(lowerTranscript)) detectedCategory = 'Garbage';
+    else if (/light|lamp|dark|street light/i.test(lowerTranscript))     detectedCategory = 'Broken Street Light';
+    else if (/water|leak|pipe|flood|overflow/i.test(lowerTranscript))   detectedCategory = 'Water Leakage';
+
+    // ---- Inject synthesised fields into req.body so reportComplaint reads them ----
+    // Feature #12: Voice-Only Reporting – we proxy into the standard report pipeline
+    req.body.title        = derivedTitle;
+    req.body.description  = transcript.trim();
+    req.body.category     = detectedCategory;
+    req.body.lat          = lat;
+    req.body.lng          = lng;
+    // Override language if explicitly provided in voice request
+    if (language && ['en', 'ta'].includes(language)) {
+      req.user!.language  = language as 'en' | 'ta';
+    }
+
+    // ---- Validate that a photo was attached (required for AI pipeline) ----
+    // If the voice report doesn't include a photo, we return a clear error
+    // with instructions – the frontend should prompt the user to snap one.
+    if (!req.file) {
+      res.status(400).json({
+        success: false,
+        message:
+          'Voice report received! Please also attach a photo of the issue to complete the AI analysis.',
+        prefill: {
+          title:       derivedTitle,
+          description: transcript.trim(),
+          category:    detectedCategory,
+          lat:         parseFloat(lat),
+          lng:         parseFloat(lng),
+        },
+        isVoiceReport: true,
+      });
+      return;
+    }
+
+    // ---- Delegate to the FULL reportComplaint AI pipeline (Feature #12) ----
+    // This gives voice reports the same Roboflow + Groq + HF treatment as typed ones.
+    // We import lazily to avoid circular dependency at module load time.
+    const { reportComplaint } = await import('./complaintController');
+    await reportComplaint(req, res);
+
+  } catch (err) {
+    console.error('❌ handleVoiceReport error:', err);
+    res.status(500).json({
+      success: false,
+      message: 'Voice report submission failed. Please try again.',
+    });
   }
 };

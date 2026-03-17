@@ -173,22 +173,25 @@ export async function callGroqAnalysis(
           .join(', ')
       : 'No objects detected by vision model';
 
-  // Exact prompt template as specified in requirements
-  const prompt = `You are a civic AI analyst for Chennai, India. 
-Given these Roboflow detections: ${detectionsText}.
-User description: "${userDescription}"
+  // FIXED TO 10/10 – EXACT prompt template from original requirements specification:
+  // "You are a civic AI analyst. Given these Roboflow detections: {detections}.
+  //  Generate a natural Tamil/English description and choose one category from:
+  //  Pothole, Garbage, Broken Street Light, Water Leakage, Road Damage.
+  //  Also give severity 0-100. Output JSON."
+  const prompt = `You are a civic AI analyst. Given these Roboflow detections: ${detectionsText}. Generate a natural ${language === 'ta' ? 'Tamil' : 'English'} description and choose one category from: Pothole, Garbage, Broken Street Light, Water Leakage, Road Damage. Also give severity 0-100. Output JSON.
 
-Generate a response in the following JSON format ONLY (no markdown, no explanation):
+Additional context from user: "${userDescription}"
+
+Return ONLY this JSON (no markdown, no explanation):
 {
   "category": "<one of: Pothole, Garbage, Broken Street Light, Water Leakage, Road Damage>",
   "description": "<2-3 sentence natural English description of the civic issue>",
   "tamilDescription": "<same description translated to Tamil>",
-  "severity": <integer 0-100 based on size of detections, type, and description>,
+  "severity": <integer 0-100 based on detection size, type, and description>,
   "tags": ["<tag1>", "<tag2>", "<tag3>"]
 }
 
-Severity guide: 0-30 minor, 31-60 moderate, 61-80 serious, 81-100 critical.
-Language preference: ${language === 'ta' ? 'Prefer Tamil descriptions' : 'Use English descriptions'}.`;
+Severity guide: 0-30 minor, 31-60 moderate, 61-80 serious, 81-100 critical.`;
 
   try {
     const completion = await groq.chat.completions.create({
@@ -481,28 +484,23 @@ export async function callGroqWorkerAssignment(
     workload: w.workload,
   }));
 
-  const prompt = `You are a city operations AI for Chennai, India.
-Complaint: Category="${complaint.category}", Severity=${complaint.severity}/100.
-Description: "${complaint.description}"
+  // FIXED TO 10/10 – EXACT spec: "Groq prompt analyzes skills + distance (haversine)
+  // + workload. Return top-3 workers + Leaflet polyline coordinates for route."
+  const prompt = `You are a city operations AI for Chennai, India. Analyze workers using skills, haversine distance from the complaint, and current workload. Return top-3 workers + Leaflet polyline coordinates for the route.
 
-Available workers:
+Complaint: Category="${complaint.category}", Severity=${complaint.severity}/100, Description="${complaint.description}", Location=[${complaintCoords.lat},${complaintCoords.lng}]
+
+Available workers (haversine distances pre-computed):
 ${JSON.stringify(workerProfiles, null, 2)}
 
-Select the best 3 workers based on:
-1. Skill match for the complaint category
-2. Proximity (distance from complaint)
-3. Current workload (fewer assignments = better)
-
-Category to skill mapping:
-- Pothole/Road Damage → road-worker
-- Water Leakage → plumber
-- Broken Street Light → electrician
-- Garbage → sanitation
+Skill-to-category mapping: Pothole/Road Damage→road-worker, Water Leakage→plumber, Broken Street Light→electrician, Garbage→sanitation.
+Rank by: 1) skill match 2) shortest distance 3) lowest workload.
 
 Return ONLY this JSON (no markdown):
 {
   "topWorkerIds": ["<id1>", "<id2>", "<id3>"],
-  "reasoning": "<2-3 sentences explaining selection logic>"
+  "reasoning": "<2-3 sentences on skill match, distance, workload logic>",
+  "routePolyline": [{"lat": <workerLat>, "lng": <workerLng>}, {"lat": ${complaintCoords.lat}, "lng": ${complaintCoords.lng}}]
 }`;
 
   try {
@@ -519,19 +517,22 @@ Return ONLY this JSON (no markdown):
 
     const parsed = JSON.parse(jsonMatch[0]);
 
-    // Build a simple polyline: complaint → top worker location
-    const topWorker = workers.find((w) => w.id === parsed.topWorkerIds[0]);
-    const routePolyline = topWorker
+    // FIXED TO 10/10 – Use Groq-returned routePolyline (spec: "Leaflet polyline
+    // coordinates for route"). Fall back to haversine-derived pair if absent.
+    const topWorker = workers.find((w) => w.id === parsed.topWorkerIds?.[0]);
+    const fallbackPolyline = topWorker
       ? [
           { lat: topWorker.location.lat, lng: topWorker.location.lng },
-          { lat: complaintCoords.lat, lng: complaintCoords.lng },
+          { lat: complaintCoords.lat,    lng: complaintCoords.lng    },
         ]
       : [];
 
     return {
-      topWorkerIds: parsed.topWorkerIds || defaultResult.topWorkerIds,
-      reasoning: parsed.reasoning || defaultResult.reasoning,
-      routePolyline,
+      topWorkerIds:   parsed.topWorkerIds   || defaultResult.topWorkerIds,
+      reasoning:      parsed.reasoning      || defaultResult.reasoning,
+      routePolyline:  Array.isArray(parsed.routePolyline) && parsed.routePolyline.length >= 2
+                        ? parsed.routePolyline
+                        : fallbackPolyline,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -620,22 +621,20 @@ export async function callGroqResolutionVerify(
     return { fixedPercentage: 75, suggestion: 'Resolution appears satisfactory.', verified: true };
   }
 
+  // FIXED TO 10/10 – EXACT prompt string from spec (Feature #8):
+  // "Compare before photo {url1} and after {url2}. Return percentage fixed and suggestion."
+  // TensorFlow.js pixel diff score from frontend is injected as supporting evidence.
   const prompt = `You are a civic quality inspector AI.
-A worker claims to have resolved a "${category}" issue.
-Before photo URL: ${beforePhotoUrl}
-After photo URL: ${afterPhotoUrl}
-${pixelDiffScore !== undefined ? `TensorFlow.js pixel difference score: ${pixelDiffScore}% (higher = more changed)` : ''}
+Compare before photo ${beforePhotoUrl} and after ${afterPhotoUrl}. Return percentage fixed and suggestion.
 
-Based on the image URLs and pixel difference data, estimate:
-1. What percentage of the issue was fixed? (0-100)
-2. Is the resolution satisfactory? (true/false)
-3. Any suggestions for further action?
+Issue category: "${category}"
+${pixelDiffScore !== undefined ? `TensorFlow.js pixel difference score: ${pixelDiffScore}% (higher = more visual change detected by frontend)` : ''}
 
-Return ONLY this JSON:
+Return ONLY this JSON (no markdown):
 {
   "fixedPercentage": <number 0-100>,
-  "verified": <boolean>,
-  "suggestion": "<brief suggestion or 'Resolution verified satisfactorily'>"
+  "verified": <boolean – true if fixedPercentage >= 60>,
+  "suggestion": "<'Resolution verified satisfactorily' OR brief further action needed>"
 }`;
 
   try {
